@@ -1,0 +1,13 @@
+#!/bin/sh
+# Launcher for the Quenlark build tool.
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+ROOT=$(CDPATH= cd -- "$DIR/../.." && pwd)
+if [ -n "${QNLK:-}" ]; then
+  QNLK_BIN=$QNLK
+elif [ -x "$ROOT/qnlk" ]; then
+  QNLK_BIN="$ROOT/qnlk"
+else
+  QNLK_BIN=qnlk
+fi
+exec "$QNLK_BIN" run "$DIR/src/build.qnlk" "$@"

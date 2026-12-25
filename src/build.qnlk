@@ -1,0 +1,146 @@
+# qnlk-build: manifest-driven build tool written in Quenlark.
+# It parses quenlark.qbuild text, lists targets, creates output directories,
+# and invokes the Quenlark compiler as an argv list (never through a shell).
+
+let usage_text = "usage: qnlk-build [--list] [--manifest FILE] [--compiler PATH] [TARGET ...]\n  --manifest FILE   manifest to read (default: quenlark.qbuild)\n  --compiler PATH   compiler override (default: manifest compiler, or qnlk-compile)\n  --list            list target names and do not build\n  TARGET ...        build these targets and their NEEDS dependencies (default: all)";
+
+# Run only the selected thunk; used wherever the unselected branch has I/O.
+let when_result = fn(mask, yes_fn, no_fn) =>
+  bind(
+    or_else(
+      bind(choose(mask, ok("yes"), err("no")), fn(ignored) => ok({arm: "yes", value: yes_fn()})),
+      fn(ignored) => ok({arm: "no", value: no_fn()})),
+    fn(tagged) => tagged.value);
+
+let lazy_state = fn(fallback, mask, yes_fn, no_fn) =>
+  unwrap_or(when_result(mask, fn() => ok(yes_fn()), fn() => ok(no_fn())), fallback);
+
+let is_target_name = fn(name) =>
+  len(name) > 0 & name != "." & name != ".." & all(chars(name), fn(c) => is_alnum(c) | c == "_" | c == "-" | c == ".");
+
+# -------------------------------------------------------------- manifest
+let parse_target = fn(acc, toks, line_no) =>
+  let bad = fn(msg) => put(acc, "error", "manifest line " + to_string(line_no) + ": " + msg);
+  choose(len(toks) < 3, bad("target needs NAME and SOURCE"),
+    let name = get(toks, 1, "");
+    let source = get(toks, 2, "");
+    choose(!is_target_name(name), bad("invalid target name `" + name + "` (use letters, digits, _, -, .; not . or ..)"),
+      choose(find(acc.targets, fn(item) => item.name == name) != null, bad("duplicate target `" + name + "`"),
+        let needs_ok = len(toks) == 5 & lower(get(toks, 3, "")) == "needs";
+        let shape_ok = len(toks) == 3 | needs_ok;
+        let deps = choose(needs_ok, split(get(toks, 4, ""), ","), []);
+        choose(shape_ok,
+          put(acc, "targets", push(acc.targets, {name: name, source: source, needs: deps, line: line_no})),
+          bad("target syntax is `target NAME SOURCE [NEEDS dep1,dep2]`")))));
+
+let parse_manifest = fn(text) =>
+  let fin = foldi(split(text, "\n"), {project: "", compiler: null, out: "build", targets: [], error: null}, fn(acc, line, index) =>
+    choose(acc.error != null, acc,
+      let no_comment = get(split(line, "#"), 0, "");
+      let toks = split_whitespace(no_comment);
+      let n = len(toks);
+      let line_no = index + 1;
+      choose(n == 0, acc,
+        let head = get(toks, 0, "");
+        let bad = fn(msg) => put(acc, "error", "manifest line " + to_string(line_no) + ": " + msg);
+        choose(head == "project", choose(n == 2, put(acc, "project", get(toks, 1, "")), bad("project needs exactly one NAME")),
+          choose(head == "compiler", choose(n == 2, put(acc, "compiler", get(toks, 1, "")), bad("compiler needs exactly one PATH")),
+            choose(head == "out", choose(n == 2, put(acc, "out", get(toks, 1, "")), bad("out needs exactly one DIR")),
+              choose(head == "target", parse_target(acc, toks, line_no), bad("unknown directive `" + head + "`"))))))));
+  choose(fin.error != null, err(fin.error),
+    ok({project: fin.project, compiler: fin.compiler, out: fin.out, targets: fin.targets}));
+
+let validate_manifest = fn(manifest) =>
+  let checked = fold(manifest.targets, {seen: [], error: null}, fn(acc, target) =>
+    choose(acc.error != null, acc,
+      choose(all(target.needs, fn(dep) => contains(acc.seen, dep)),
+        {seen: push(acc.seen, target.name), error: null},
+        {seen: acc.seen, error: "manifest line " + to_string(target.line) + ": target `" + target.name + "` needs a target not defined earlier (dependencies must appear before dependents)"})));
+  choose(manifest.project == "", err("manifest is missing a `project NAME` directive"),
+    choose(checked.error != null, err(checked.error),
+      choose(len(manifest.targets) == 0, err("manifest defines no targets"),
+        ok(manifest))));
+
+# ------------------------------------------------------------------ paths
+let resolve_path = fn(base, path) => choose(starts_with(path, "/"), path, path_join(base, path));
+
+let select_targets = fn(manifest, requested) =>
+  let initial = choose(len(requested) == 0, map(manifest.targets, fn(item) => item.name), requested);
+  let closure = drive({want: initial, selected: [], bad: null}, fn(s) =>
+    lazy_state(s, len(s.want) == 0 | s.bad != null, fn() => err(s), fn() =>
+      let name = s.want[0];
+      let rest = drop(s.want, 1);
+      lazy_state(s, contains(s.selected, name), fn() => ok({want: rest, selected: s.selected, bad: null}), fn() =>
+        let target = find(manifest.targets, fn(item) => item.name == name);
+        lazy_state({want: [], selected: s.selected, bad: "unknown target: " + name}, target == null,
+          fn() => err({want: [], selected: s.selected, bad: "unknown target: " + name}),
+          fn() => ok({want: concat(rest, target.needs), selected: push(s.selected, name), bad: null})))));
+  choose(closure.bad != null, err(closure.bad),
+    ok(filter(manifest.targets, fn(item) => contains(closure.selected, item.name))));
+
+# ------------------------------------------------------------------ build
+let build_targets = fn(manifest, manifest_path, selected, compiler_override) =>
+  let base = dirname(manifest_path);
+  let base_dir = choose(base == "", ".", base);
+  let compiler = lazy_state("qnlk-compile", compiler_override != null, fn() => compiler_override, fn() =>
+    lazy_state("qnlk-compile", manifest.compiler != null, fn() => resolve_path(base_dir, manifest.compiler), fn() => "qnlk-compile"));
+  let out_dir = resolve_path(base_dir, manifest.out);
+  let fin = fold(selected, {failed: false, error: null, built: []}, fn(acc, target) =>
+    lazy_state(acc, acc.failed, fn() => acc, fn() =>
+      let out_path = resolve_path(out_dir, target.name + ".qnlk");
+      let source_path = resolve_path(base_dir, target.source);
+      let made = make_dir(dirname(out_path));
+      lazy_state({failed: true, error: "cannot create output directory `" + dirname(out_path) + "`: " + to_string(error(made)), built: acc.built},
+        is_ok(made), fn() =>
+          let result = run([compiler, "-o", out_path, source_path]);
+          let failed_state = {failed: true, error: "compiler failed for target `" + target.name + "`: " + choose(is_ok(result), get(value(result), "stderr", "") + get(value(result), "stdout", ""), "could not run compiler `" + compiler + "`"), built: acc.built};
+          lazy_state(failed_state, is_ok(result) & get(value(result), "status", -1) == 0,
+            fn() => {failed: false, error: null, built: push(acc.built, {name: target.name, out: out_path})},
+            fn() => failed_state),
+        fn() => {failed: true, error: "cannot create output directory `" + dirname(out_path) + "`: " + to_string(error(made)), built: acc.built})));
+  choose(fin.failed, err(fin.error), ok(fin.built));
+
+# --------------------------------------------------------------------- CLI
+let parse_cli = fn(args) =>
+  let st = fold(args, {help: false, list: false, manifest: "quenlark.qbuild", compiler: null, targets: [], want_manifest: false, want_compiler: false, bad: null}, fn(acc, arg) =>
+    choose(acc.bad != null, acc,
+      choose(acc.want_manifest, put(put(acc, "manifest", arg), "want_manifest", false),
+        choose(acc.want_compiler, put(put(acc, "compiler", arg), "want_compiler", false),
+          choose(arg == "--help" | arg == "-h", put(acc, "help", true),
+            choose(arg == "--list", put(acc, "list", true),
+              choose(arg == "--manifest", put(acc, "want_manifest", true),
+                choose(arg == "--compiler", put(acc, "want_compiler", true),
+                  choose(starts_with(arg, "-"), put(acc, "bad", "unknown option: " + arg),
+                    put(acc, "targets", push(acc.targets, arg)))))))))));
+  choose(st.bad != null, err(st.bad),
+    choose(st.want_manifest, err("missing argument after --manifest"),
+      choose(st.want_compiler, err("missing argument after --compiler"),
+        choose(st.help, ok({help: true}), ok(st)))));
+
+let print_list = fn(manifest) =>
+  let text = fold(manifest.targets, "", fn(acc, target) => acc + target.name + "\n");
+  let _ = write(text);
+  null;
+
+let print_built = fn(built) =>
+  let text = fold(built, "", fn(acc, item) => acc + "Built " + item.name + " -> " + item.out + "\n");
+  let _ = write(text);
+  null;
+
+let program = fn(args) =>
+  bind(parse_cli(args), fn(opts) =>
+    when_result(get(opts, "help", false), fn() => ok(print(usage_text)), fn() =>
+      bind(read_text_file(opts.manifest), fn(text) =>
+        bind(parse_manifest(text), fn(manifest) =>
+          bind(validate_manifest(manifest), fn(valid) =>
+            bind(select_targets(valid, opts.targets), fn(selected) =>
+              when_result(opts.list,
+                fn() => ok(print_list(valid)),
+                fn() => bind(build_targets(valid, opts.manifest, selected, opts.compiler), fn(built) => ok(print_built(built))))))))));
+
+let main = fn(args) =>
+  or_else(program(args), fn(reason) =>
+    let _ = eprint("qnlk-build: " + to_string(reason));
+    finish(1));
+
+main
